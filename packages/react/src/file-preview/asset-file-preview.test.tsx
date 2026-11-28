@@ -163,12 +163,36 @@ describe('AssetFilePreview', () => {
 		expect(host.querySelector('button')).toBeNull()
 	})
 
-	test('video and audio play from the source without a download', async () => {
+	test('video and audio are downloaded through the loader and play from a blob, never the network URL', async () => {
 		const calls: string[] = []
 		await render(<AssetFilePreview source="/media/clip.mp4" name="Clip" kind="video" pathPrefix="/media/" fetcher={serving('x', calls)} />)
-		expect(host.querySelector('video')?.getAttribute('aria-label')).toBe('Clip')
-		await render(<AssetFilePreview source="/media/track.mp3" name="Track" kind="audio" pathPrefix="/media/" fetcher={serving('x', calls)} labels={{ audio: { play: 'Hrát', pause: 'Pauza', position: 'Pozice', volume: 'Hlasitost' } }} />)
+		expect(host.querySelector('video')).toBeNull()
+		await settle()
+		const video = host.querySelector('video')
+		expect(video?.getAttribute('aria-label')).toBe('Clip')
+		expect(video?.getAttribute('src')?.startsWith('blob:')).toBe(true)
+		await render(
+			<AssetFilePreview source="/media/track.mp3" name="Track" kind="audio" pathPrefix="/media/" fetcher={serving('x', calls)} labels={{ audio: { play: 'Hrát', pause: 'Pauza', position: 'Pozice', volume: 'Hlasitost' } }} />,
+		)
+		await settle()
 		expect(host.querySelector('button')?.getAttribute('aria-label') ?? host.querySelector('button')?.textContent).toContain('Hrát')
-		expect(calls).toHaveLength(0)
+		expect(calls).toEqual(['https://cms.example/media/clip.mp4', 'https://cms.example/media/track.mp3'])
+	})
+
+	test('a relative media source loads exactly the URL that was checked', async () => {
+		// On a page under /admin/, a document-relative load of "media/clip.mp4" would hit
+		// /admin/media/clip.mp4; the loader resolves and fetches one URL against the origin.
+		const calls: string[] = []
+		await render(<AssetFilePreview source="media/clip.mp4" name="Clip" kind="video" pathPrefix="/media/" fetcher={serving('x', calls)} />)
+		await settle()
+		expect(calls).toEqual(['https://cms.example/media/clip.mp4'])
+		expect(host.querySelector('video')?.getAttribute('src')?.startsWith('blob:')).toBe(true)
+	})
+
+	test('media over its size cap shows the error and no player', async () => {
+		await render(<AssetFilePreview source="/media/long.mp4" name="Long" kind="video" pathPrefix="/media/" mediaMaxBytes={4} fetcher={serving('more than four bytes')} />)
+		await settle()
+		expect(host.querySelector('video')).toBeNull()
+		expect(host.textContent).toContain('Could not display this file')
 	})
 })

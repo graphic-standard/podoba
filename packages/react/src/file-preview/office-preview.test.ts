@@ -68,6 +68,22 @@ describe('officePreviewSections', () => {
 		expect(await officePreviewSections(xlsx)).toEqual([{ title: 'Data', text: 'A1: 7' }])
 	})
 
+	test('cells pointing at one large shared string stay within the text budget', async () => {
+		// 200 rows of 50 cells all referencing a 200 KB string would be about 2 GB of text if
+		// built whole; it must stop at the 100,000-character budget instead.
+		const big = 'x'.repeat(200_000)
+		const row = (n: number) => `<row r="${n}">${Array.from({ length: 50 }, (_, c) => `<c r="R${n}C${c}" t="s"><v>0</v></c>`).join('')}</row>`
+		const xlsx = zip({
+			'xl/sharedStrings.xml': `<sst ${s}><si><t>${big}</t></si></sst>`,
+			'xl/worksheets/sheet1.xml': `<worksheet ${s}><sheetData>${Array.from({ length: 200 }, (_, n) => row(n + 1)).join('')}</sheetData></worksheet>`,
+		})
+		const started = Date.now()
+		const [sheet] = await officePreviewSections(xlsx)
+		expect(sheet?.text.length).toBe(100_000)
+		expect(sheet?.text.startsWith('R1C0: xxx')).toBe(true)
+		expect(Date.now() - started).toBeLessThan(10_000)
+	})
+
 	test('a sheet without a resolvable name gets its number', async () => {
 		const xlsx = zip({
 			'xl/workbook.xml': `<workbook ${s}><sheets><sheet name="Lost" sheetId="1"/></sheets></workbook>`,

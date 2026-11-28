@@ -39,6 +39,8 @@ export type AssetPreviewSourceOptions = {
 	fetcher?: AssetPreviewFetcher
 	/** The page's origin; relative sources resolve against it. Default `window.location.origin`. */
 	origin?: string
+	/** Largest download in bytes. Default `ASSET_PREVIEW_MAX_BYTES` (12 MB). */
+	maxBytes?: number
 }
 
 // An encoded slash, backslash or dot is not a path segment to the URL parser, but a server
@@ -61,12 +63,15 @@ export function resolvePreviewSource(source: string, pathPrefix: string, origin:
 }
 
 /**
- * Download a file for a viewer, bounded at `ASSET_PREVIEW_MAX_BYTES`. Errors are thrown as
+ * Download a file for a viewer, bounded at `maxBytes`. Errors are thrown as
  * `PREVIEW_SOURCE_INVALID` (see `resolvePreviewSource`), `PREVIEW_UNAVAILABLE` (not ok, or
  * no body) and `PREVIEW_TOO_LARGE`. Credentials go only to the page's own origin, and
  * redirects are refused.
  */
-export async function loadAssetPreviewBytes(source: string, { signal, pathPrefix, fetcher = fetch, origin = window.location.origin }: AssetPreviewSourceOptions): Promise<Uint8Array> {
+export async function loadAssetPreviewBytes(
+	source: string,
+	{ signal, pathPrefix, fetcher = fetch, origin = window.location.origin, maxBytes = ASSET_PREVIEW_MAX_BYTES }: AssetPreviewSourceOptions,
+): Promise<Uint8Array<ArrayBuffer>> {
 	const url = resolvePreviewSource(source, pathPrefix, origin)
 	const response = await fetcher(url, { credentials: url.origin === origin ? 'same-origin' : 'omit', mode: 'cors', redirect: 'error', signal })
 	if (!response.ok || !response.body) throw Error('PREVIEW_UNAVAILABLE')
@@ -74,12 +79,12 @@ export async function loadAssetPreviewBytes(source: string, { signal, pathPrefix
 	const chunks: Uint8Array[] = []
 	let size = 0
 	try {
-		if (Number(response.headers.get('content-length')) > ASSET_PREVIEW_MAX_BYTES) throw Error('PREVIEW_TOO_LARGE')
+		if (Number(response.headers.get('content-length')) > maxBytes) throw Error('PREVIEW_TOO_LARGE')
 		while (true) {
 			const next = await reader.read()
 			if (next.done) break
 			size += next.value.byteLength
-			if (size > ASSET_PREVIEW_MAX_BYTES) throw Error('PREVIEW_TOO_LARGE')
+			if (size > maxBytes) throw Error('PREVIEW_TOO_LARGE')
 			chunks.push(next.value)
 		}
 	} finally {
@@ -144,6 +149,32 @@ function odfText(block: Element): string {
 }
 
 const xmlParts = /^(?:word\/document\.xml|ppt\/slides\/slide\d+\.xml|xl\/(?:sharedStrings|workbook)\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/worksheets\/sheet\d+\.xml|content\.xml)$/
+
+const localNodes = (root: Element | Document, name: string) => [...root.querySelectorAll('*')].filter((node) => node.localName === name)
+
+/**
+ * A sheet's text, cell by cell (`A1: value`, tab between cells, newline between rows), up
+ * to 200 rows of 50 cells. Never longer than `budget`: building stops as soon as it is
+ * reached, so cells referencing one large shared string cannot multiply it in memory.
+ */
+function sheetText(doc: Document, strings: readonly string[], budget: number): string {
+	let out = ''
+	const add = (piece: string) => {
+		if (out.length >= budget) return false
+		out += piece.slice(0, budget - out.length)
+		return out.length < budget
+	}
+	const rows = localNodes(doc, 'row').slice(0, 200)
+	for (const [rowIndex, row] of rows.entries()) {
+		if (rowIndex > 0 && !add('\n')) break
+		for (const [cellIndex, cell] of localNodes(row, 'c').slice(0, 50).entries()) {
+			const raw = localNodes(cell, 'v')[0]?.textContent ?? localNodes(cell, 't').map((t) => t.textContent).join('')
+			const value = cell.getAttribute('t') === 's' ? (strings[Number(raw)] ?? '') : raw
+			if (!add(`${cellIndex > 0 ? '\t' : ''}${cell.getAttribute('r') ?? ''}: `) || !add(value)) return out
+		}
+	}
+	return out
+}
 
 /** Parts read for lookups (strings, sheet names), not shown as sections. */
 const lookupParts = new Set(['xl/sharedStrings.xml', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels'])
@@ -238,18 +269,9 @@ export async function officePreviewSections(bytes: Uint8Array): Promise<Document
 		if (path.startsWith('xl/worksheets/')) {
 			// Without a resolvable name, the sheet's number: neutral, and in no language.
 			title = sheetNameByPath.get(path) || (path.match(/sheet(\d+)/)?.[1] ?? '')
-			text = nodes(doc, 'row')
-				.slice(0, 200)
-				.map((row) =>
-					nodes(row, 'c')
-						.slice(0, 50)
-						.map((cell) => {
-							const raw = nodes(cell, 'v')[0]?.textContent ?? nodes(cell, 't').map((t) => t.textContent).join('')
-							return `${cell.getAttribute('r') ?? ''}: ${cell.getAttribute('t') === 's' ? (strings[Number(raw)] ?? '') : raw}`
-						})
-						.join('\t'),
-				)
-				.join('\n')
+			// Built against the remaining budget cell by cell: cells can all point at one large
+			// shared string, so the text could grow far past the XML's size before a final cut.
+			text = sheetText(doc, strings, remaining)
 		} else if (path === 'content.xml') {
 			// OpenDocument: paragraphs and headings, in document order.
 			text = nodes(doc, 'p', 'h')

@@ -1,5 +1,5 @@
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { AudioPlayer, type AudioPlayerLabels } from '../components/audio-player'
 import { Button } from '../components/button'
 import { LibraryAssetPreview } from '../components/library-asset-preview'
@@ -11,7 +11,6 @@ import {
 	decodePreviewText,
 	loadAssetPreviewBytes,
 	officePreviewSections,
-	resolvePreviewSource,
 } from './document-preview'
 
 export type AssetFilePreviewLabels = {
@@ -64,10 +63,14 @@ export const defaultAssetFilePreviewLabels: AssetFilePreviewLabels = {
 
 type FileKind = Exclude<AssetPreviewKind, 'image'>
 
+/** Default cap for audio and video, which are downloaded whole before they play. */
+export const ASSET_PREVIEW_MEDIA_MAX_BYTES = 50 * 1024 * 1024
+
 export type AssetFilePreviewProps = {
 	/**
-	 * The file's URL. Loaded (fetched, or played for audio and video) only if it passes
-	 * `resolvePreviewSource` for `pathPrefix`; otherwise the viewer shows its error.
+	 * The file's URL. Downloaded through `loadAssetPreviewBytes` (only within `pathPrefix`,
+	 * credentials same-origin only, no redirects, a size cap); audio and video then play
+	 * from a blob of those bytes. A refused or failed source shows the error.
 	 */
 	source: string
 	/** The file's name, for accessible names and the page labels. */
@@ -91,6 +94,11 @@ export type AssetFilePreviewProps = {
 	pdfAssets?: { wasmUrl?: string; cMapUrl?: string; standardFontDataUrl?: string }
 	/** Heading level of the Office section titles (sheet and slide names). Default 2. */
 	headingLevel?: 2 | 3 | 4 | 5 | 6
+	/**
+	 * Largest audio or video file to preview, in bytes (it is downloaded whole first).
+	 * Default `ASSET_PREVIEW_MEDIA_MAX_BYTES` (50 MB); a larger one shows the error.
+	 */
+	mediaMaxBytes?: number
 	/** Sample text for the font specimen. Default `labels.fontSample`. */
 	fontSample?: string
 	/** Sample size in px. Default 48. */
@@ -391,6 +399,7 @@ function AssetFileViewer({
 	pdfWorkerSrc,
 	pdfAssets,
 	headingLevel = 2,
+	mediaMaxBytes = ASSET_PREVIEW_MEDIA_MAX_BYTES,
 	fontSample,
 	fontSize = 48,
 	editableFontPreview = false,
@@ -406,32 +415,28 @@ function AssetFileViewer({
 	// In a ref, so an inline fetcher does not refetch on every render.
 	const fetcherRef = useRef(fetcher)
 	fetcherRef.current = fetcher
-	// Audio and video play straight from `source`, so they pass the same source check first.
+	// Audio and video are downloaded through the same guarded loader as every other file
+	// (credentials same-origin only, no redirects, a size cap) and played from a blob URL.
+	// Given the network URL, a media element would follow redirects and send cookies itself.
 	const isMedia = kind === 'video' || kind === 'audio'
-	const mediaAllowed = useMemo(() => {
-		if (!isMedia) return false
-		try {
-			resolvePreviewSource(source, pathPrefix)
-			return true
-		} catch {
-			return false
-		}
-	}, [isMedia, source, pathPrefix])
+	const [mediaUrl, setMediaUrl] = useState<string | null>(null)
+	useEffect(() => {
+		if (!mediaUrl) return
+		return () => URL.revokeObjectURL(mediaUrl)
+	}, [mediaUrl])
 	useEffect(() => {
 		if (kind === 'unsupported') return
-		if (isMedia) {
-			if (!mediaAllowed) setError(true)
-			return
-		}
 		if (kind === 'pdf' && !pdfWorkerSrc) {
 			setError(true)
 			return
 		}
 		const controller = new AbortController()
-		void loadAssetPreviewBytes(source, { signal: controller.signal, pathPrefix, fetcher: fetcherRef.current })
+		const maxBytes = isMedia ? mediaMaxBytes : undefined
+		void loadAssetPreviewBytes(source, { signal: controller.signal, pathPrefix, fetcher: fetcherRef.current, maxBytes })
 			.then(async (value) => {
 				if (controller.signal.aborted) return
-				if (kind === 'font') setBytes(value)
+				if (isMedia) setMediaUrl(URL.createObjectURL(new Blob([value])))
+				else if (kind === 'font') setBytes(value)
 				else if (kind === 'pdf') {
 					if (new TextDecoder().decode(value.subarray(0, 1024)).indexOf('%PDF-') < 0) throw Error('PREVIEW_INVALID')
 					setBytes(value)
@@ -444,7 +449,7 @@ function AssetFileViewer({
 				if (!controller.signal.aborted) setError(true)
 			})
 		return () => controller.abort()
-	}, [source, kind, isMedia, mediaAllowed, pathPrefix, pdfWorkerSrc, attempt])
+	}, [source, kind, isMedia, mediaMaxBytes, pathPrefix, pdfWorkerSrc, attempt])
 
 	if (kind === 'unsupported' || error) {
 		return (
@@ -467,12 +472,11 @@ function AssetFileViewer({
 			</div>
 		)
 	}
-	// Gated on render too: the effect that flags a refused source runs only after the first paint.
-	if (isMedia && !mediaAllowed) return null
-	if (kind === 'video') {
-		return <video controls playsInline preload="metadata" aria-label={name} src={source} onError={fail} className="h-auto max-h-full w-auto max-w-full object-contain" />
+	// Media elements only ever get the downloaded blob, never `source` itself.
+	if (kind === 'video' && mediaUrl) {
+		return <video controls playsInline preload="metadata" aria-label={name} src={mediaUrl} onError={fail} className="h-auto max-h-full w-auto max-w-full object-contain" />
 	}
-	if (kind === 'audio') return <AudioPlayer src={source} name={name} onError={fail} labels={labels.audio} />
+	if (kind === 'audio' && mediaUrl) return <AudioPlayer src={mediaUrl} name={name} onError={fail} labels={labels.audio} />
 	if (kind === 'font' && bytes) {
 		return (
 			<FontSpecimen
