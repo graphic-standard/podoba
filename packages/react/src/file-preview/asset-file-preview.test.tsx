@@ -188,6 +188,59 @@ describe('AssetFilePreview', () => {
 		expect(host.querySelector('video')?.getAttribute('src')?.startsWith('blob:')).toBe(true)
 	})
 
+	test('retry after a media error drops the failed blob and plays the new download', async () => {
+		const revoked: string[] = []
+		const original = URL.revokeObjectURL
+		URL.revokeObjectURL = (url: string) => {
+			revoked.push(url)
+			original.call(URL, url)
+		}
+		try {
+			const calls: string[] = []
+			await render(<AssetFilePreview source="/media/clip.mp4" name="Clip" kind="video" pathPrefix="/media/" fetcher={serving('x', calls)} />)
+			await settle()
+			const first = host.querySelector('video')?.getAttribute('src')
+			// The browser could not decode it.
+			await act(async () => host.querySelector('video')?.dispatchEvent(new Event('error')))
+			expect(host.querySelector('video')).toBeNull()
+			await act(async () => host.querySelector('button')?.click())
+			await settle()
+			const second = host.querySelector('video')?.getAttribute('src')
+			expect(calls).toHaveLength(2)
+			expect(second?.startsWith('blob:')).toBe(true)
+			expect(second).not.toBe(first)
+			expect(revoked).toContain(first!)
+		} finally {
+			URL.revokeObjectURL = original
+		}
+	})
+
+	test("the media blob is revoked on unmount, whether or not it was shown", async () => {
+		const revoked: string[] = []
+		const created: string[] = []
+		const originalRevoke = URL.revokeObjectURL
+		const originalCreate = URL.createObjectURL
+		URL.revokeObjectURL = (url: string) => {
+			revoked.push(url)
+			originalRevoke.call(URL, url)
+		}
+		URL.createObjectURL = (blob: Blob) => {
+			const url = originalCreate.call(URL, blob)
+			created.push(url)
+			return url
+		}
+		try {
+			await render(<AssetFilePreview source="/media/clip.mp4" name="Clip" kind="video" pathPrefix="/media/" fetcher={serving('x')} />)
+			await settle()
+			await act(async () => root.render(<p>gone</p>))
+			expect(created).toHaveLength(1)
+			expect(revoked).toEqual(created)
+		} finally {
+			URL.revokeObjectURL = originalRevoke
+			URL.createObjectURL = originalCreate
+		}
+	})
+
 	test('media over its size cap shows the error and no player', async () => {
 		await render(<AssetFilePreview source="/media/long.mp4" name="Long" kind="video" pathPrefix="/media/" mediaMaxBytes={4} fetcher={serving('more than four bytes')} />)
 		await settle()

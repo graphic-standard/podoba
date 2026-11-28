@@ -71,7 +71,7 @@ export function resolvePreviewSource(source: string, pathPrefix: string, origin:
 export async function loadAssetPreviewBytes(
 	source: string,
 	{ signal, pathPrefix, fetcher = fetch, origin = window.location.origin, maxBytes = ASSET_PREVIEW_MAX_BYTES }: AssetPreviewSourceOptions,
-): Promise<Uint8Array<ArrayBuffer>> {
+): Promise<Uint8Array> {
 	const url = resolvePreviewSource(source, pathPrefix, origin)
 	const response = await fetcher(url, { credentials: url.origin === origin ? 'same-origin' : 'omit', mode: 'cors', redirect: 'error', signal })
 	if (!response.ok || !response.body) throw Error('PREVIEW_UNAVAILABLE')
@@ -127,11 +127,16 @@ function ooxmlText(paragraph: Element): string {
 	return out
 }
 
-/** The text of an OpenDocument paragraph or heading, with `tab`, `line-break` and `s` (spaces) kept. */
-function odfText(block: Element): string {
+/**
+ * The text of an OpenDocument paragraph or heading, with `tab`, `line-break` and `s` (spaces)
+ * kept, never longer than `budget` (a short `<text:s text:c="100"/>` expands, so the cut
+ * happens while building).
+ */
+function odfText(block: Element, budget: number): string {
 	let out = ''
 	const walk = (node: Node) => {
 		for (const child of Array.from(node.childNodes)) {
+			if (out.length >= budget) return
 			if (child.nodeType === 3) out += child.nodeValue ?? ''
 			else if (child.nodeType === 1) {
 				const element = child as Element
@@ -145,7 +150,7 @@ function odfText(block: Element): string {
 		}
 	}
 	walk(block)
-	return out
+	return out.slice(0, budget)
 }
 
 const xmlParts = /^(?:word\/document\.xml|ppt\/slides\/slide\d+\.xml|xl\/(?:sharedStrings|workbook)\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/worksheets\/sheet\d+\.xml|content\.xml)$/
@@ -274,9 +279,13 @@ export async function officePreviewSections(bytes: Uint8Array): Promise<Document
 			text = sheetText(doc, strings, remaining)
 		} else if (path === 'content.xml') {
 			// OpenDocument: paragraphs and headings, in document order.
-			text = nodes(doc, 'p', 'h')
-				.map((block) => odfText(block))
-				.join('\n')
+			// Joined against the remaining budget, so expanded spaces cannot pile up past it.
+			text = ''
+			for (const block of nodes(doc, 'p', 'h')) {
+				if (text.length >= remaining) break
+				text += (text ? '\n' : '') + odfText(block, remaining - text.length)
+			}
+			text = text.slice(0, remaining)
 		} else {
 			// Word and PowerPoint. A text box's paragraphs appear twice (mc:Choice and
 			// mc:Fallback); the fallback copy is skipped.

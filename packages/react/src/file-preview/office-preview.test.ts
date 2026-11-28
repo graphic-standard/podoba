@@ -84,6 +84,17 @@ describe('officePreviewSections', () => {
 		expect(Date.now() - started).toBeLessThan(10_000)
 	})
 
+	test('expanded OpenDocument spaces stay within the text budget', async () => {
+		// Each 22-byte text:s expands to 100 spaces; 20,000 of them would be 2 million characters.
+		const spaces = '<text:s text:c="100"/>'.repeat(2_000)
+		const odt = zip({
+			'content.xml': `<office:document-content ${odf}><office:body><office:text>${`<text:p>a${spaces}</text:p>`.repeat(10)}</office:text></office:body></office:document-content>`,
+		})
+		const [section] = await officePreviewSections(odt)
+		expect(section?.text.length).toBe(100_000)
+		expect(section?.text.startsWith('a ')).toBe(true)
+	})
+
 	test('a sheet without a resolvable name gets its number', async () => {
 		const xlsx = zip({
 			'xl/workbook.xml': `<workbook ${s}><sheets><sheet name="Lost" sheetId="1"/></sheets></workbook>`,

@@ -421,10 +421,9 @@ function AssetFileViewer({
 	const isMedia = kind === 'video' || kind === 'audio'
 	const [mediaUrl, setMediaUrl] = useState<string | null>(null)
 	useEffect(() => {
-		if (!mediaUrl) return
-		return () => URL.revokeObjectURL(mediaUrl)
-	}, [mediaUrl])
-	useEffect(() => {
+		// The blob URL belongs to this load: revoked in this effect's cleanup (unmount, another
+		// file, a retry) whether or not the state update that shows it ever rendered.
+		let created: string | null = null
 		if (kind === 'unsupported') return
 		if (kind === 'pdf' && !pdfWorkerSrc) {
 			setError(true)
@@ -435,7 +434,13 @@ function AssetFileViewer({
 		void loadAssetPreviewBytes(source, { signal: controller.signal, pathPrefix, fetcher: fetcherRef.current, maxBytes })
 			.then(async (value) => {
 				if (controller.signal.aborted) return
-				if (isMedia) setMediaUrl(URL.createObjectURL(new Blob([value])))
+				if (isMedia) {
+					// The loader returns a fresh array over its own buffer, so the buffer is exactly
+					// the file. Passed as an ArrayBuffer to keep older TypeScript (no generic
+					// Uint8Array) compiling this source.
+					created = URL.createObjectURL(new Blob([value.buffer as ArrayBuffer]))
+					setMediaUrl(created)
+				}
 				else if (kind === 'font') setBytes(value)
 				else if (kind === 'pdf') {
 					if (new TextDecoder().decode(value.subarray(0, 1024)).indexOf('%PDF-') < 0) throw Error('PREVIEW_INVALID')
@@ -448,7 +453,10 @@ function AssetFileViewer({
 			.catch(() => {
 				if (!controller.signal.aborted) setError(true)
 			})
-		return () => controller.abort()
+		return () => {
+			controller.abort()
+			if (created) URL.revokeObjectURL(created)
+		}
 	}, [source, kind, isMedia, mediaMaxBytes, pathPrefix, pdfWorkerSrc, attempt])
 
 	if (kind === 'unsupported' || error) {
@@ -462,6 +470,9 @@ function AssetFileViewer({
 							setBytes(null)
 							setSections([])
 							setError(false)
+							// The failed blob goes too: the effect's cleanup revokes it, and the player
+							// stays unmounted until the new download is in.
+							setMediaUrl(null)
 							setAttempt((value) => value + 1)
 						}}
 					>
