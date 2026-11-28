@@ -4,7 +4,7 @@ GlobalRegistrator.register({ url: 'https://cms.example/admin/' })
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { AssetFilePreview } from './asset-file-preview'
+import { AssetFilePreview, LocalFontPreview } from './asset-file-preview'
 import type { AssetPreviewFetcher } from './document-preview'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 afterAll(() => GlobalRegistrator.unregister())
@@ -79,13 +79,30 @@ describe('AssetFilePreview', () => {
 	test('section titles take the given heading level', async () => {
 		const { strToU8, zipSync } = await import('fflate')
 		const xlsx = zipSync({
-			'xl/workbook.xml': strToU8('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Budget" sheetId="1"/></sheets></workbook>'),
+			'xl/workbook.xml': strToU8(
+				'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>',
+			),
+			'xl/_rels/workbook.xml.rels': strToU8(
+				'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="sheet" Target="worksheets/sheet1.xml"/></Relationships>',
+			),
 			'xl/worksheets/sheet1.xml': strToU8('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1"><v>12</v></c></row></sheetData></worksheet>'),
 		})
 		await render(<AssetFilePreview source="/media/data.xlsx" name="Data" kind="office" pathPrefix="/media/" headingLevel={3} fetcher={async () => new Response(xlsx)} />)
 		await settle()
 		expect(host.querySelector('h3')?.textContent).toBe('Budget')
 		expect(host.querySelector('h2')).toBeNull()
+	})
+
+	test('LocalFontPreview starts fresh for a different file', async () => {
+		// happy-dom has no FontFace, so every font fails; what matters is that the error belongs to one file.
+		const first = new File([new Uint8Array([1])], 'first.woff2', { lastModified: 1 })
+		await render(<LocalFontPreview file={first} />)
+		await settle()
+		const failed = host.innerHTML
+		const second = new File([new Uint8Array([2])], 'second.woff2', { lastModified: 2 })
+		await render(<LocalFontPreview file={second} labels={{ loading: 'Reading the new font' }} />)
+		expect(host.textContent).toContain('Reading the new font')
+		expect(failed).toContain('Could not display this file')
 	})
 
 	test('an inline fetcher does not refetch on every render', async () => {

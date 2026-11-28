@@ -143,7 +143,20 @@ function odfText(block: Element): string {
 	return out
 }
 
-const xmlParts = /^(?:word\/document\.xml|ppt\/slides\/slide\d+\.xml|xl\/(?:sharedStrings|workbook)\.xml|xl\/worksheets\/sheet\d+\.xml|content\.xml)$/
+const xmlParts = /^(?:word\/document\.xml|ppt\/slides\/slide\d+\.xml|xl\/(?:sharedStrings|workbook)\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/worksheets\/sheet\d+\.xml|content\.xml)$/
+
+/** Parts read for lookups (strings, sheet names), not shown as sections. */
+const lookupParts = new Set(['xl/sharedStrings.xml', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels'])
+
+/**
+ * A relationship target as a path inside the archive: `worksheets/sheet1.xml` (relative to
+ * `xl/`) or `/xl/worksheets/sheet1.xml` (absolute) both give `xl/worksheets/sheet1.xml`.
+ * Only compared with part names, never used to open anything.
+ */
+function workbookTargetPath(target: string): string {
+	if (target.startsWith('/')) return target.slice(1)
+	return `xl/${target.replace(/^\.\//, '')}`
+}
 
 /**
  * The text of a Word, Excel or PowerPoint file (or an OpenDocument one), section by
@@ -203,17 +216,28 @@ export async function officePreviewSections(bytes: Uint8Array): Promise<Document
 	const sections: DocumentPreviewSection[] = []
 	const shared = parts.get('xl/sharedStrings.xml')
 	const strings = shared ? nodes(xml(shared), 'si').map((node) => nodes(node, 't').map((t) => t.textContent).join('')) : []
+	// A sheet's name belongs to its relationship id, not to the number in its file name:
+	// workbook.xml names each sheet with an r:id, and workbook.xml.rels maps that id to the
+	// part (a chart sheet listed first would otherwise lend its name to the first worksheet).
+	const sheetNameByPath = new Map<string, string>()
 	const workbook = parts.get('xl/workbook.xml')
-	const sheetNames = workbook ? nodes(xml(workbook), 'sheet').map((node) => node.getAttribute('name') ?? '') : []
+	const workbookRels = parts.get('xl/_rels/workbook.xml.rels')
+	if (workbook && workbookRels) {
+		const targets = new Map(nodes(xml(workbookRels), 'Relationship').map((rel) => [rel.getAttribute('Id') ?? '', rel.getAttribute('Target') ?? '']))
+		for (const sheet of nodes(xml(workbook), 'sheet')) {
+			const target = targets.get(sheet.getAttribute('r:id') ?? '')
+			if (target) sheetNameByPath.set(workbookTargetPath(target), sheet.getAttribute('name') ?? '')
+		}
+	}
 	let remaining = TEXT_LIMIT
 	for (const [path, value] of [...parts].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))) {
-		if (path === 'xl/sharedStrings.xml' || path === 'xl/workbook.xml' || remaining <= 0 || sections.length >= 50) continue
+		if (lookupParts.has(path) || remaining <= 0 || sections.length >= 50) continue
 		const doc = xml(value)
 		let text: string
 		let title = ''
 		if (path.startsWith('xl/worksheets/')) {
-			const index = Number(path.match(/sheet(\d+)/)?.[1] ?? 1) - 1
-			title = sheetNames[index] ?? String(index + 1)
+			// Without a resolvable name, the sheet's number: neutral, and in no language.
+			title = sheetNameByPath.get(path) || (path.match(/sheet(\d+)/)?.[1] ?? '')
 			text = nodes(doc, 'row')
 				.slice(0, 200)
 				.map((row) =>

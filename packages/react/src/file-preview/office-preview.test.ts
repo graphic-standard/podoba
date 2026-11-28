@@ -9,6 +9,11 @@ const zip = (files: Record<string, string>) => zipSync(Object.fromEntries(Object
 const w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 const mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
 const s = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+const r = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+const rels = (targets: Record<string, string>) =>
+	`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${Object.entries(targets)
+		.map(([id, target]) => `<Relationship Id="${id}" Type="sheet" Target="${target}"/>`)
+		.join('')}</Relationships>`
 const odf = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"'
 
 describe('officePreviewSections', () => {
@@ -45,11 +50,30 @@ describe('officePreviewSections', () => {
 
 	test('reads a sheet cell by cell, with shared strings and the sheet name', async () => {
 		const xlsx = zip({
-			'xl/workbook.xml': `<workbook ${s}><sheets><sheet name="Budget" sheetId="1"/></sheets></workbook>`,
+			'xl/workbook.xml': `<workbook ${s} ${r}><sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+			'xl/_rels/workbook.xml.rels': rels({ rId1: 'worksheets/sheet1.xml' }),
 			'xl/sharedStrings.xml': `<sst ${s}><si><t>Item</t></si><si><t>Balls</t></si></sst>`,
 			'xl/worksheets/sheet1.xml': `<worksheet ${s}><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>12</v></c></row><row><c r="A2" t="s"><v>1</v></c></row></sheetData></worksheet>`,
 		})
 		expect(await officePreviewSections(xlsx)).toEqual([{ title: 'Budget', text: 'A1: Item\tB1: 12\nA2: Balls' }])
+	})
+
+	test('a sheet is named through its relationship, not by its file number', async () => {
+		// A chart sheet first: by position, the worksheet would be called "Chart1".
+		const xlsx = zip({
+			'xl/workbook.xml': `<workbook ${s} ${r}><sheets><sheet name="Chart1" sheetId="1" r:id="rId1"/><sheet name="Data" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+			'xl/_rels/workbook.xml.rels': rels({ rId1: 'chartsheets/sheet1.xml', rId2: '/xl/worksheets/sheet1.xml' }),
+			'xl/worksheets/sheet1.xml': `<worksheet ${s}><sheetData><row><c r="A1"><v>7</v></c></row></sheetData></worksheet>`,
+		})
+		expect(await officePreviewSections(xlsx)).toEqual([{ title: 'Data', text: 'A1: 7' }])
+	})
+
+	test('a sheet without a resolvable name gets its number', async () => {
+		const xlsx = zip({
+			'xl/workbook.xml': `<workbook ${s}><sheets><sheet name="Lost" sheetId="1"/></sheets></workbook>`,
+			'xl/worksheets/sheet3.xml': `<worksheet ${s}><sheetData><row><c r="A1"><v>1</v></c></row></sheetData></worksheet>`,
+		})
+		expect((await officePreviewSections(xlsx))[0]?.title).toBe('3')
 	})
 
 	test('never decompresses parts other than the content XML', async () => {

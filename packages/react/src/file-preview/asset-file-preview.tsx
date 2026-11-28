@@ -323,8 +323,18 @@ function FontSpecimen({
 	)
 }
 
-/** Preview a font the user picked (before upload) as a large editable "Ag". */
-export function LocalFontPreview({ file, labels: labelOverrides }: { file: File; labels?: Partial<AssetFilePreviewLabels> }) {
+export type LocalFontPreviewProps = { file: File; labels?: Partial<AssetFilePreviewLabels> }
+
+/**
+ * Preview a font the user picked (before upload) as a large editable "Ag". A different
+ * file starts fresh: no error or bytes from the previous one carry over.
+ */
+export function LocalFontPreview(props: LocalFontPreviewProps) {
+	const { file } = props
+	return <LocalFontViewer key={`${file.name}:${file.size}:${file.lastModified}`} {...props} />
+}
+
+function LocalFontViewer({ file, labels: labelOverrides }: LocalFontPreviewProps) {
 	const labels = { ...defaultAssetFilePreviewLabels, ...labelOverrides }
 	const [bytes, setBytes] = useState<Uint8Array | null>(null)
 	const [error, setError] = useState(false)
