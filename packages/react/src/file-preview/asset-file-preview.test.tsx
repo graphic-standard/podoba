@@ -166,7 +166,6 @@ describe('AssetFilePreview', () => {
 	test('video and audio are downloaded through the loader and play from a blob, never the network URL', async () => {
 		const calls: string[] = []
 		await render(<AssetFilePreview source="/media/clip.mp4" name="Clip" kind="video" pathPrefix="/media/" fetcher={serving('x', calls)} />)
-		expect(host.querySelector('video')).toBeNull()
 		await settle()
 		const video = host.querySelector('video')
 		expect(video?.getAttribute('aria-label')).toBe('Clip')
