@@ -1,5 +1,5 @@
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { AudioPlayer, type AudioPlayerLabels } from '../components/audio-player'
 import { Button } from '../components/button'
 import { LibraryAssetPreview } from '../components/library-asset-preview'
@@ -11,6 +11,7 @@ import {
 	decodePreviewText,
 	loadAssetPreviewBytes,
 	officePreviewSections,
+	resolvePreviewSource,
 } from './document-preview'
 
 export type AssetFilePreviewLabels = {
@@ -64,19 +65,32 @@ export const defaultAssetFilePreviewLabels: AssetFilePreviewLabels = {
 type FileKind = Exclude<AssetPreviewKind, 'image'>
 
 export type AssetFilePreviewProps = {
-	/** The file's URL. Fetched only within `pathPrefix` (see `loadAssetPreviewBytes`). */
+	/**
+	 * The file's URL. Loaded (fetched, or played for audio and video) only if it passes
+	 * `resolvePreviewSource` for `pathPrefix`; otherwise the viewer shows its error.
+	 */
 	source: string
 	/** The file's name, for accessible names and the page labels. */
 	name: string
 	/** From `assetPreviewKind`. Images have their own viewers (`PhotoPreview`, `LogoPreview`). */
 	kind: FileKind
-	/** Only sources whose path starts with this are fetched, e.g. `/media/`. */
+	/** Only sources whose path starts with this are loaded, e.g. `/media/`. Must start and end with `/`. */
 	pathPrefix: string
 	/**
-	 * URL of pdf.js's worker (`pdfjs-dist/build/pdf.worker.min.mjs`), served by the app.
-	 * Needed for PDFs; without it a PDF shows the "unavailable" state.
+	 * URL of pdf.js's worker (`pdfjs-dist/build/pdf.worker.min.mjs`), served by the app from
+	 * the same `pdfjs-dist` version it installs as the peer (the API and the worker must
+	 * match). Needed for PDFs; without it a PDF shows the "unavailable" state.
 	 */
 	pdfWorkerSrc?: string
+	/**
+	 * Where the app serves pdf.js's extra assets, each a folder URL ending in `/`, copied from
+	 * the same `pdfjs-dist`: `wasmUrl` (`wasm/`, for JPEG 2000 images), `cMapUrl` (`cmaps/`,
+	 * for CJK text) and `standardFontDataUrl` (`standard_fonts/`, for PDFs that don't embed
+	 * their fonts). Without them most PDFs still render; those features fall back or show blank.
+	 */
+	pdfAssets?: { wasmUrl?: string; cMapUrl?: string; standardFontDataUrl?: string }
+	/** Heading level of the Office section titles (sheet and slide names). Default 2. */
+	headingLevel?: 2 | 3 | 4 | 5 | 6
 	/** Sample text for the font specimen. Default `labels.fontSample`. */
 	fontSample?: string
 	/** Sample size in px. Default 48. */
@@ -88,9 +102,29 @@ export type AssetFilePreviewProps = {
 	fetcher?: AssetPreviewFetcher
 }
 
-function PdfPages({ bytes, name, workerSrc, labels, onError }: { bytes: Uint8Array; name: string; workerSrc: string; labels: AssetFilePreviewLabels; onError: () => void }) {
+/** A loading or status line that reads on a dark stage and on a light container alike. */
+const statusClass = 'rounded-md bg-surface px-3 py-2 text-body text-fg'
+
+function PdfPages({
+	bytes,
+	name,
+	workerSrc,
+	assets,
+	labels,
+	onError,
+}: {
+	bytes: Uint8Array
+	name: string
+	workerSrc: string
+	assets?: AssetFilePreviewProps['pdfAssets']
+	labels: AssetFilePreviewLabels
+	onError: () => void
+}) {
 	const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null)
 	const [page, setPage] = useState(0)
+	const wasmUrl = assets?.wasmUrl
+	const cMapUrl = assets?.cMapUrl
+	const standardFontDataUrl = assets?.standardFontDataUrl
 	useEffect(() => {
 		let active = true
 		let task: PDFDocumentLoadingTask | undefined
@@ -98,7 +132,15 @@ function PdfPages({ bytes, name, workerSrc, labels, onError }: { bytes: Uint8Arr
 			.then(async (module) => {
 				if (!active) return
 				module.GlobalWorkerOptions.workerSrc = workerSrc
-				task = module.getDocument({ data: bytes.slice(), enableXfa: false, useSystemFonts: true })
+				task = module.getDocument({
+					data: bytes.slice(),
+					enableXfa: false,
+					useSystemFonts: true,
+					wasmUrl,
+					cMapUrl,
+					cMapPacked: cMapUrl ? true : undefined,
+					standardFontDataUrl,
+				})
 				const document = await task.promise
 				if (document.numPages > 500) {
 					await task.destroy()
@@ -113,8 +155,14 @@ function PdfPages({ bytes, name, workerSrc, labels, onError }: { bytes: Uint8Arr
 			active = false
 			void task?.destroy()
 		}
-	}, [bytes, workerSrc, onError])
-	if (!pdf) return <p role="status" className="text-body text-fg-inverted">{labels.loading}</p>
+	}, [bytes, workerSrc, wasmUrl, cMapUrl, standardFontDataUrl, onError])
+	if (!pdf) {
+		return (
+			<p role="status" className={statusClass}>
+				{labels.loading}
+			</p>
+		)
+	}
 	return (
 		<div className="h-full min-h-0 w-full">
 			<LibraryAssetPreview
@@ -182,7 +230,7 @@ function PdfPage({ pdf, page, name, labels, onError }: { pdf: PDFDocumentProxy; 
 			<canvas ref={canvas} role="img" aria-label={labels.page(name, page, pdf.numPages)} className="max-h-full max-w-full bg-surface object-contain" />
 			<p className="sr-only">{pageText}</p>
 			{rendering ? (
-				<p role="status" className="text-small text-fg-inverted">
+				<p role="status" className={`mt-2 ${statusClass}`}>
 					{labels.loading}
 				</p>
 			) : null}
@@ -239,7 +287,7 @@ function FontSpecimen({
 	}, [bytes, family, onError])
 	if (!ready) {
 		return (
-			<p role="status" className={light ? 'text-body text-fg-muted' : 'text-body text-white'}>
+			<p role="status" className={light ? 'text-body text-fg-muted' : statusClass}>
 				{labels.loading}
 			</p>
 		)
@@ -317,13 +365,22 @@ export function LocalFontPreview({ file, labels: labelOverrides }: { file: File;
  * fullscreen view), the text of Office documents, plain text, a font specimen, audio and
  * video. Everything happens in the browser: no Office viewer or iframe, no HTML rendered
  * from the file, no macros. Text is shown as text. Failure shows a message and a retry.
+ *
+ * A new `source` or `kind` starts fresh: no bytes, text, error or PDF page carry over, so
+ * one viewer can be reused for next and previous.
  */
-export function AssetFilePreview({
+export function AssetFilePreview(props: AssetFilePreviewProps) {
+	return <AssetFileViewer key={`${props.kind}:${props.source}`} {...props} />
+}
+
+function AssetFileViewer({
 	source,
 	name,
 	kind,
 	pathPrefix,
 	pdfWorkerSrc,
+	pdfAssets,
+	headingLevel = 2,
 	fontSample,
 	fontSize = 48,
 	editableFontPreview = false,
@@ -339,27 +396,45 @@ export function AssetFilePreview({
 	// In a ref, so an inline fetcher does not refetch on every render.
 	const fetcherRef = useRef(fetcher)
 	fetcherRef.current = fetcher
+	// Audio and video play straight from `source`, so they pass the same source check first.
+	const isMedia = kind === 'video' || kind === 'audio'
+	const mediaAllowed = useMemo(() => {
+		if (!isMedia) return false
+		try {
+			resolvePreviewSource(source, pathPrefix)
+			return true
+		} catch {
+			return false
+		}
+	}, [isMedia, source, pathPrefix])
 	useEffect(() => {
-		if (kind === 'unsupported' || kind === 'video' || kind === 'audio') return
+		if (kind === 'unsupported') return
+		if (isMedia) {
+			if (!mediaAllowed) setError(true)
+			return
+		}
 		if (kind === 'pdf' && !pdfWorkerSrc) {
 			setError(true)
 			return
 		}
 		const controller = new AbortController()
 		void loadAssetPreviewBytes(source, { signal: controller.signal, pathPrefix, fetcher: fetcherRef.current })
-			.then((value) => {
+			.then(async (value) => {
 				if (controller.signal.aborted) return
 				if (kind === 'font') setBytes(value)
 				else if (kind === 'pdf') {
 					if (new TextDecoder().decode(value.subarray(0, 1024)).indexOf('%PDF-') < 0) throw Error('PREVIEW_INVALID')
 					setBytes(value)
-				} else setSections(kind === 'office' ? officePreviewSections(value) : [{ title: '', text: decodePreviewText(value) }])
+				} else {
+					const next = kind === 'office' ? await officePreviewSections(value) : [{ title: '', text: decodePreviewText(value) }]
+					if (!controller.signal.aborted) setSections(next)
+				}
 			})
 			.catch(() => {
 				if (!controller.signal.aborted) setError(true)
 			})
 		return () => controller.abort()
-	}, [source, kind, pathPrefix, pdfWorkerSrc, attempt])
+	}, [source, kind, isMedia, mediaAllowed, pathPrefix, pdfWorkerSrc, attempt])
 
 	if (kind === 'unsupported' || error) {
 		return (
@@ -382,6 +457,8 @@ export function AssetFilePreview({
 			</div>
 		)
 	}
+	// Gated on render too: the effect that flags a refused source runs only after the first paint.
+	if (isMedia && !mediaAllowed) return null
 	if (kind === 'video') {
 		return <video controls playsInline preload="metadata" aria-label={name} src={source} onError={fail} className="h-auto max-h-full w-auto max-w-full object-contain" />
 	}
@@ -400,14 +477,20 @@ export function AssetFilePreview({
 			/>
 		)
 	}
-	if (kind === 'pdf' && bytes && pdfWorkerSrc) return <PdfPages bytes={bytes} name={name} workerSrc={pdfWorkerSrc} labels={labels} onError={fail} />
+	if (kind === 'pdf' && bytes && pdfWorkerSrc) return <PdfPages bytes={bytes} name={name} workerSrc={pdfWorkerSrc} assets={pdfAssets} labels={labels} onError={fail} />
 	if (sections.length) {
+		const Heading = `h${headingLevel}` as const
 		return (
-			<section aria-label={name} className="h-full w-full overflow-auto rounded-lg bg-surface p-5 text-fg">
+			// Focusable, so a keyboard user can scroll it (Safari and Firefox don't tab to scroll regions).
+			<section
+				aria-label={name}
+				tabIndex={0}
+				className="h-full w-full overflow-auto rounded-lg bg-surface p-5 text-fg outline-none focus-visible:ring-2 focus-visible:ring-ring"
+			>
 				<p className="mb-4 text-small text-fg-muted">{kind === 'office' ? labels.contentOnly : labels.textOnly}</p>
 				{sections.map((section, index) => (
 					<div key={index} className="mb-6">
-						{section.title ? <h2 className="mb-3 text-body font-medium">{section.title}</h2> : null}
+						{section.title ? <Heading className="mb-3 text-body font-medium">{section.title}</Heading> : null}
 						<pre className="whitespace-pre-wrap break-words font-mono text-small">{section.text}</pre>
 					</div>
 				))}
@@ -415,7 +498,7 @@ export function AssetFilePreview({
 		)
 	}
 	return (
-		<p role="status" className="text-body text-white">
+		<p role="status" className={statusClass}>
 			{labels.loading}
 		</p>
 	)

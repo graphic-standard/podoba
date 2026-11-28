@@ -1,5 +1,3 @@
-import { Unzip, UnzipInflate } from 'fflate'
-
 /** Largest file the viewers download, and the largest archive they open. */
 export const ASSET_PREVIEW_MAX_BYTES = 12 * 1024 * 1024
 /** Largest total of decompressed Office XML. */
@@ -35,7 +33,7 @@ export type AssetPreviewSourceOptions = {
 	/**
 	 * Only URLs whose path starts with this prefix are fetched (e.g. `/media/`). The viewer
 	 * sends same-origin cookies, so this keeps a stored or crafted source from reaching an
-	 * API endpoint on the same origin.
+	 * API endpoint on the same origin. Must start and end with `/`.
 	 */
 	pathPrefix: string
 	fetcher?: AssetPreviewFetcher
@@ -43,17 +41,33 @@ export type AssetPreviewSourceOptions = {
 	origin?: string
 }
 
+// An encoded slash, backslash or dot is not a path segment to the URL parser, but a server
+// that decodes before routing may treat it as one (`/media/..%2Fapi` → `/api`).
+const encodedSeparator = /%(?:2f|5c|2e)/i
+
 /**
- * Download a file for a viewer, bounded at `ASSET_PREVIEW_MAX_BYTES`. Errors are thrown as
- * `PREVIEW_SOURCE_INVALID` (not http(s), has credentials in the URL, or outside
- * `pathPrefix`), `PREVIEW_UNAVAILABLE` (not ok, or no body) and `PREVIEW_TOO_LARGE`.
- * Credentials go only to the page's own origin, and redirects are refused.
+ * The URL a viewer may load `source` from, or a thrown `PREVIEW_SOURCE_INVALID`: http(s)
+ * only, no credentials in the URL, a path within `pathPrefix` (which must start and end
+ * with `/`), and no encoded slash, backslash or dot in the path. The URL parser has already
+ * resolved plain `.` and `..` segments, so the prefix is checked on the real path.
  */
-export async function loadAssetPreviewBytes(source: string, { signal, pathPrefix, fetcher = fetch, origin = window.location.origin }: AssetPreviewSourceOptions): Promise<Uint8Array> {
+export function resolvePreviewSource(source: string, pathPrefix: string, origin: string = window.location.origin): URL {
 	const url = new URL(source, origin)
-	if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !pathPrefix || !url.pathname.startsWith(pathPrefix)) {
+	const prefixOk = pathPrefix.startsWith('/') && pathPrefix.endsWith('/')
+	if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !prefixOk || !url.pathname.startsWith(pathPrefix) || encodedSeparator.test(url.pathname)) {
 		throw Error('PREVIEW_SOURCE_INVALID')
 	}
+	return url
+}
+
+/**
+ * Download a file for a viewer, bounded at `ASSET_PREVIEW_MAX_BYTES`. Errors are thrown as
+ * `PREVIEW_SOURCE_INVALID` (see `resolvePreviewSource`), `PREVIEW_UNAVAILABLE` (not ok, or
+ * no body) and `PREVIEW_TOO_LARGE`. Credentials go only to the page's own origin, and
+ * redirects are refused.
+ */
+export async function loadAssetPreviewBytes(source: string, { signal, pathPrefix, fetcher = fetch, origin = window.location.origin }: AssetPreviewSourceOptions): Promise<Uint8Array> {
+	const url = resolvePreviewSource(source, pathPrefix, origin)
 	const response = await fetcher(url, { credentials: url.origin === origin ? 'same-origin' : 'omit', mode: 'cors', redirect: 'error', signal })
 	if (!response.ok || !response.body) throw Error('PREVIEW_UNAVAILABLE')
 	const reader = response.body.getReader()
@@ -82,6 +96,53 @@ export async function loadAssetPreviewBytes(source: string, { signal, pathPrefix
 
 export type DocumentPreviewSection = { title: string; text: string }
 
+const hasAncestor = (node: Element, localName: string): boolean => {
+	for (let parent = node.parentElement; parent; parent = parent.parentElement) if (parent.localName === localName) return true
+	return false
+}
+
+/**
+ * The text of a Word or PowerPoint paragraph: its runs' `t`, with `tab` as a tab and
+ * `br`/`cr` as a line break. Paragraph and run properties (which hold tab stops) and a text
+ * box's fallback copy are skipped; a nested paragraph is listed on its own.
+ */
+function ooxmlText(paragraph: Element): string {
+	let out = ''
+	const walk = (node: Element) => {
+		for (const child of Array.from(node.children)) {
+			const name = child.localName
+			if (name === 'p' || name === 'pPr' || name === 'rPr' || name === 'Fallback') continue
+			if (name === 't') out += child.textContent ?? ''
+			else if (name === 'tab') out += '\t'
+			else if (name === 'br' || name === 'cr') out += '\n'
+			else walk(child)
+		}
+	}
+	walk(paragraph)
+	return out
+}
+
+/** The text of an OpenDocument paragraph or heading, with `tab`, `line-break` and `s` (spaces) kept. */
+function odfText(block: Element): string {
+	let out = ''
+	const walk = (node: Node) => {
+		for (const child of Array.from(node.childNodes)) {
+			if (child.nodeType === 3) out += child.nodeValue ?? ''
+			else if (child.nodeType === 1) {
+				const element = child as Element
+				// A nested paragraph or heading (in a frame) is listed on its own.
+				if (element.localName === 'p' || element.localName === 'h') continue
+				if (element.localName === 'tab') out += '\t'
+				else if (element.localName === 'line-break') out += '\n'
+				else if (element.localName === 's') out += ' '.repeat(Math.min(Number(element.getAttribute('text:c') ?? element.getAttribute('c') ?? 1) || 1, 100))
+				else walk(element)
+			}
+		}
+	}
+	walk(block)
+	return out
+}
+
 const xmlParts = /^(?:word\/document\.xml|ppt\/slides\/slide\d+\.xml|xl\/(?:sharedStrings|workbook)\.xml|xl\/worksheets\/sheet\d+\.xml|content\.xml)$/
 
 /**
@@ -91,10 +152,13 @@ const xmlParts = /^(?:word\/document\.xml|ppt\/slides\/slide\d+\.xml|xl\/(?:shar
  * Only the content XML parts are decompressed. Macros, images, relationships and external
  * links are never opened, a DOCTYPE or entity declaration is refused, and the archive is
  * bounded: 12 MB in, 16 MB of XML out, 2000 entries, 50 sections, 100,000 characters.
- * Throws `PREVIEW_TOO_LARGE`, `PREVIEW_INVALID`, or `PREVIEW_UNAVAILABLE` when there is no text.
+ * Rejects with `PREVIEW_TOO_LARGE`, `PREVIEW_INVALID`, or `PREVIEW_UNAVAILABLE` when there
+ * is no text. Loads `fflate` on first use, so a consumer that never shows an Office file
+ * does not need it installed.
  */
-export function officePreviewSections(bytes: Uint8Array): DocumentPreviewSection[] {
+export async function officePreviewSections(bytes: Uint8Array): Promise<DocumentPreviewSection[]> {
 	if (bytes.byteLength > ASSET_PREVIEW_MAX_BYTES) throw Error('PREVIEW_TOO_LARGE')
+	const { Unzip, UnzipInflate } = await import('fflate')
 	const parts = new Map<string, string>()
 	let total = 0
 	let entries = 0
@@ -134,7 +198,7 @@ export function officePreviewSections(bytes: Uint8Array): DocumentPreviewSection
 		if (doc.getElementsByTagName('parsererror').length) throw Error('PREVIEW_INVALID')
 		return doc
 	}
-	const nodes = (doc: Document | Element, name: string) => [...doc.querySelectorAll('*')].filter((node) => node.localName === name)
+	const nodes = (doc: Document | Element, ...names: string[]) => [...doc.querySelectorAll('*')].filter((node) => names.includes(node.localName))
 
 	const sections: DocumentPreviewSection[] = []
 	const shared = parts.get('xl/sharedStrings.xml')
@@ -162,9 +226,17 @@ export function officePreviewSections(bytes: Uint8Array): DocumentPreviewSection
 						.join('\t'),
 				)
 				.join('\n')
+		} else if (path === 'content.xml') {
+			// OpenDocument: paragraphs and headings, in document order.
+			text = nodes(doc, 'p', 'h')
+				.map((block) => odfText(block))
+				.join('\n')
 		} else {
+			// Word and PowerPoint. A text box's paragraphs appear twice (mc:Choice and
+			// mc:Fallback); the fallback copy is skipped.
 			text = nodes(doc, 'p')
-				.map((p) => (path.startsWith('word/') || path.startsWith('ppt/') ? nodes(p, 't').map((t) => t.textContent).join('') : (p.textContent ?? '')))
+				.filter((p) => !hasAncestor(p, 'Fallback'))
+				.map((p) => ooxmlText(p))
 				.join('\n')
 			if (path.startsWith('ppt/')) title = path.match(/slide(\d+)/)?.[1] ?? ''
 		}

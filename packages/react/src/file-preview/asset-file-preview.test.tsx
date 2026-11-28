@@ -39,6 +39,55 @@ describe('AssetFilePreview', () => {
 		expect(region?.textContent).toContain('Text preview')
 	})
 
+	test('the text region can be focused to scroll it', async () => {
+		await render(<AssetFilePreview source="/media/notes.txt" name="Notes" kind="text" pathPrefix="/media/" fetcher={serving('Hi')} />)
+		await settle()
+		expect(host.querySelector<HTMLElement>('section[aria-label="Notes"]')?.tabIndex).toBe(0)
+	})
+
+	test('a file that failed does not leave the next file on the error', async () => {
+		const fetcher: AssetPreviewFetcher = async (input) => (String(input).endsWith('/broken.txt') ? new Response('', { status: 500 }) : new Response('Good file'))
+		await render(<AssetFilePreview source="/media/broken.txt" name="Broken" kind="text" pathPrefix="/media/" fetcher={fetcher} />)
+		await settle()
+		expect(host.textContent).toContain('Could not display this file')
+		await render(<AssetFilePreview source="/media/good.txt" name="Good" kind="text" pathPrefix="/media/" fetcher={fetcher} />)
+		await settle()
+		expect(host.querySelector('pre')?.textContent).toBe('Good file')
+	})
+
+	test("the previous file's text is not shown under the next file's name", async () => {
+		let release: (response: Response) => void = () => {}
+		const fetcher: AssetPreviewFetcher = (input) =>
+			String(input).endsWith('/first.txt') ? Promise.resolve(new Response('First text')) : new Promise((resolve) => (release = resolve))
+		await render(<AssetFilePreview source="/media/first.txt" name="First" kind="text" pathPrefix="/media/" fetcher={fetcher} />)
+		await settle()
+		await render(<AssetFilePreview source="/media/second.txt" name="Second" kind="text" pathPrefix="/media/" fetcher={fetcher} />)
+		await settle()
+		expect(host.textContent).not.toContain('First text')
+		await act(async () => release(new Response('Second text')))
+		await settle()
+		expect(host.querySelector('pre')?.textContent).toBe('Second text')
+	})
+
+	test('a video outside the prefix is never put in a media element', async () => {
+		await render(<AssetFilePreview source="/api/stream..%2F" name="Clip" kind="video" pathPrefix="/media/" />)
+		await settle()
+		expect(host.querySelector('video')).toBeNull()
+		expect(host.textContent).toContain('Could not display this file')
+	})
+
+	test('section titles take the given heading level', async () => {
+		const { strToU8, zipSync } = await import('fflate')
+		const xlsx = zipSync({
+			'xl/workbook.xml': strToU8('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Budget" sheetId="1"/></sheets></workbook>'),
+			'xl/worksheets/sheet1.xml': strToU8('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1"><v>12</v></c></row></sheetData></worksheet>'),
+		})
+		await render(<AssetFilePreview source="/media/data.xlsx" name="Data" kind="office" pathPrefix="/media/" headingLevel={3} fetcher={async () => new Response(xlsx)} />)
+		await settle()
+		expect(host.querySelector('h3')?.textContent).toBe('Budget')
+		expect(host.querySelector('h2')).toBeNull()
+	})
+
 	test('an inline fetcher does not refetch on every render', async () => {
 		const calls: string[] = []
 		await render(<AssetFilePreview source="/media/notes.txt" name="Notes" kind="text" pathPrefix="/media/" fetcher={serving('Hi', calls)} />)

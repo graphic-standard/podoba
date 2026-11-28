@@ -39,7 +39,7 @@
 		"@radix-ui/react-slot": "catalog:ui"
 	},
 	"//tiptap": "Only `@podoba/react/editor` (BlockEditor) needs Tiptap. Optional peers, not dependencies: the base package must not make every consumer install ProseMirror, and a peer keeps ONE @tiptap/pm in the tree — two copies of prosemirror-model break instanceof across the editor.",
-	"//file-preview": "Only `@podoba/react/file-preview` (PDF, Office, text and font viewers) needs pdfjs-dist and fflate. Optional peers, like Tiptap for the editor: the base package must not make every consumer install a PDF renderer.",
+	"//file-preview": "Only `@podoba/react/file-preview` (PDF, Office, text and font viewers) needs pdfjs-dist and fflate, and loads each only when a PDF or an Office file is shown. Optional peers, like Tiptap for the editor: the base package must not make every consumer install a PDF renderer.",
 	"peerDependencies": {
 		"react": ">=19",
 		"react-dom": ">=19",

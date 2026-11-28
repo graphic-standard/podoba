@@ -1,5 +1,13 @@
 import { describe, expect, test } from 'bun:test'
-import { ASSET_PREVIEW_MAX_BYTES, type AssetPreviewFetcher, type AssetPreviewKind, assetPreviewKind, decodePreviewText, loadAssetPreviewBytes } from './document-preview'
+import {
+	ASSET_PREVIEW_MAX_BYTES,
+	type AssetPreviewFetcher,
+	type AssetPreviewKind,
+	assetPreviewKind,
+	decodePreviewText,
+	loadAssetPreviewBytes,
+	resolvePreviewSource,
+} from './document-preview'
 
 describe('assetPreviewKind', () => {
 	test('picks the viewer from the extension', () => {
@@ -65,11 +73,36 @@ describe('loadAssetPreviewBytes', () => {
 
 	test('refuses sources outside the prefix, with credentials, or not over http', async () => {
 		calls.length = 0
-		for (const source of ['javascript:unsafe()', 'data:text/plain,hi', '/rpc/private', '/media/../rpc/private', '/media/%2e%2e/rpc/private', 'https://user:secret@cms.example/media/a.txt']) {
-			await expect(load(source)).rejects.toThrow('PREVIEW_SOURCE_INVALID')
-		}
-		await expect(loadAssetPreviewBytes('/media/a.txt', { signal, pathPrefix: '', fetcher, origin })).rejects.toThrow('PREVIEW_SOURCE_INVALID')
+		const refused = [
+			'javascript:unsafe()',
+			'data:text/plain,hi',
+			'/rpc/private',
+			'/media/../rpc/private',
+			'/media/%2e%2e/rpc/private',
+			// Encoded separators: not segments to the URL parser, but a decoding server may route them.
+			'/media/..%2Frpc/private',
+			'/media/..%2frpc/private',
+			'/media/..%5Crpc/private',
+			'/media/%2E%2E%2Frpc',
+			'https://user:secret@cms.example/media/a.txt',
+		]
+		for (const source of refused) await expect(load(source)).rejects.toThrow('PREVIEW_SOURCE_INVALID')
 		expect(calls).toHaveLength(0)
+	})
+
+	test('the prefix must start and end with a slash', async () => {
+		calls.length = 0
+		for (const pathPrefix of ['', 'media/', '/media']) {
+			await expect(loadAssetPreviewBytes('/media/a.txt', { signal, pathPrefix, fetcher, origin })).rejects.toThrow('PREVIEW_SOURCE_INVALID')
+		}
+		// Without the trailing slash `/media` would also match `/media-private/`.
+		expect(() => resolvePreviewSource('/media-private/a.txt', '/media/', origin)).toThrow('PREVIEW_SOURCE_INVALID')
+		expect(calls).toHaveLength(0)
+	})
+
+	test('resolvePreviewSource returns the URL to load', () => {
+		expect(resolvePreviewSource('/media/a%20b.txt', '/media/', origin).href).toBe('https://cms.example/media/a%20b.txt')
+		expect(resolvePreviewSource('https://storage.example/media/a.txt', '/media/', origin).origin).toBe('https://storage.example')
 	})
 
 	test('bounds the size by the header and while streaming', async () => {

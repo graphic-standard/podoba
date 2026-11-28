@@ -7,49 +7,75 @@ afterAll(() => GlobalRegistrator.unregister())
 
 const zip = (files: Record<string, string>) => zipSync(Object.fromEntries(Object.entries(files).map(([path, text]) => [path, strToU8(text)])))
 const w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+const mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
 const s = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+const odf = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"'
 
 describe('officePreviewSections', () => {
-	test('reads the paragraphs of a Word document', () => {
+	test('reads the paragraphs of a Word document', async () => {
 		const docx = zip({
 			'word/document.xml': `<w:document ${w}><w:body><w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:t>world</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:body></w:document>`,
 		})
-		expect(officePreviewSections(docx)).toEqual([{ title: '', text: 'Hello world\nSecond' }])
+		expect(await officePreviewSections(docx)).toEqual([{ title: '', text: 'Hello world\nSecond' }])
 	})
 
-	test('reads a sheet cell by cell, with shared strings and the sheet name', () => {
+	test('keeps Word tabs and line breaks, but not tab stops from paragraph properties', async () => {
+		const docx = zip({
+			'word/document.xml': `<w:document ${w}><w:body><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Name</w:t><w:tab/><w:t>Court</w:t><w:br/><w:t>Next line</w:t></w:r></w:p></w:body></w:document>`,
+		})
+		expect((await officePreviewSections(docx))[0]?.text).toBe('Name\tCourt\nNext line')
+	})
+
+	test("a text box's text comes out once, not again from its fallback copy", async () => {
+		const box = (copy: string) => `<w:txbxContent><w:p><w:r><w:t>${copy}</w:t></w:r></w:p></w:txbxContent>`
+		const docx = zip({
+			'word/document.xml': `<w:document ${w} ${mc}><w:body><w:p><w:r><w:t>Before</w:t></w:r><w:r><mc:AlternateContent><mc:Choice Requires="wps">${box('Boxed')}</mc:Choice><mc:Fallback>${box('Boxed')}</mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>`,
+		})
+		const text = (await officePreviewSections(docx))[0]?.text ?? ''
+		expect(text.match(/Boxed/g)).toHaveLength(1)
+		expect(text).toContain('Before')
+	})
+
+	test('reads OpenDocument headings and paragraphs in order, with tabs and spaces', async () => {
+		const odt = zip({
+			'content.xml': `<office:document-content ${odf}><office:body><office:text><text:h text:outline-level="1">Summer camp</text:h><text:p>Two<text:s text:c="2"/>weeks<text:tab/>July</text:p><text:h text:outline-level="2">Prices</text:h><text:p>Ask<text:line-break/>the office</text:p></office:text></office:body></office:document-content>`,
+		})
+		expect((await officePreviewSections(odt))[0]?.text).toBe('Summer camp\nTwo   weeks\tJuly\nPrices\nAsk\nthe office')
+	})
+
+	test('reads a sheet cell by cell, with shared strings and the sheet name', async () => {
 		const xlsx = zip({
 			'xl/workbook.xml': `<workbook ${s}><sheets><sheet name="Budget" sheetId="1"/></sheets></workbook>`,
 			'xl/sharedStrings.xml': `<sst ${s}><si><t>Item</t></si><si><t>Balls</t></si></sst>`,
 			'xl/worksheets/sheet1.xml': `<worksheet ${s}><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>12</v></c></row><row><c r="A2" t="s"><v>1</v></c></row></sheetData></worksheet>`,
 		})
-		expect(officePreviewSections(xlsx)).toEqual([{ title: 'Budget', text: 'A1: Item\tB1: 12\nA2: Balls' }])
+		expect(await officePreviewSections(xlsx)).toEqual([{ title: 'Budget', text: 'A1: Item\tB1: 12\nA2: Balls' }])
 	})
 
-	test('never decompresses parts other than the content XML', () => {
+	test('never decompresses parts other than the content XML', async () => {
 		// A broken macro part would throw if it were parsed; it is skipped instead.
 		const docx = zip({
 			'word/vbaProject.bin': 'plain words, not markup',
 			'word/_rels/document.xml.rels': 'plain words, not markup',
 			'word/document.xml': `<w:document ${w}><w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>`,
 		})
-		expect(officePreviewSections(docx)[0]?.text).toBe('Body')
+		expect((await officePreviewSections(docx))[0]?.text).toBe('Body')
 	})
 
-	test('refuses a DOCTYPE or entity declaration', () => {
+	test('refuses a DOCTYPE or entity declaration', async () => {
 		const docx = zip({
 			'word/document.xml': `<!DOCTYPE d [<!ENTITY x "boom">]><w:document ${w}><w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body></w:document>`,
 		})
-		expect(() => officePreviewSections(docx)).toThrow('PREVIEW_INVALID')
+		await expect(officePreviewSections(docx)).rejects.toThrow('PREVIEW_INVALID')
 	})
 
-	test('a document without text is unavailable', () => {
+	test('a document without text is unavailable', async () => {
 		const docx = zip({ 'word/document.xml': `<w:document ${w}><w:body><w:p/></w:body></w:document>` })
-		expect(() => officePreviewSections(docx)).toThrow('PREVIEW_UNAVAILABLE')
+		await expect(officePreviewSections(docx)).rejects.toThrow('PREVIEW_UNAVAILABLE')
 	})
 
-	test('a part that expands past the limit is refused', () => {
+	test('a part that expands past the limit is refused', async () => {
 		const big = `<w:document ${w}><w:body><w:p><w:r><w:t>${'a'.repeat(17 * 1024 * 1024)}</w:t></w:r></w:p></w:body></w:document>`
-		expect(() => officePreviewSections(zip({ 'word/document.xml': big }))).toThrow(/PREVIEW_(TOO_LARGE|INVALID)/)
+		await expect(officePreviewSections(zip({ 'word/document.xml': big }))).rejects.toThrow(/PREVIEW_(TOO_LARGE|INVALID)/)
 	})
 })
