@@ -99,7 +99,10 @@ describe('AssetFilePreview', () => {
 		await render(<LocalFontPreview file={first} />)
 		await settle()
 		const failed = host.innerHTML
+		// The second file's read stays pending, so the viewer shows either its own loading
+		// state (fresh) or the first file's error (state carried over).
 		const second = new File([new Uint8Array([2])], 'second.woff2', { lastModified: 2 })
+		Object.defineProperty(second, 'arrayBuffer', { value: () => new Promise<ArrayBuffer>(() => {}) })
 		await render(<LocalFontPreview file={second} labels={{ loading: 'Reading the new font' }} />)
 		expect(host.textContent).toContain('Reading the new font')
 		expect(failed).toContain('Could not display this file')
