@@ -40,7 +40,7 @@ describe('officePreviewSections', () => {
 		const odt = zip({
 			'content.xml': `<office:document-content ${odf}><office:body><office:text><text:h text:outline-level="1">Summer camp</text:h><text:p>Two<text:s text:c="2"/>weeks<text:tab/>July</text:p><text:h text:outline-level="2">Prices</text:h><text:p>Ask<text:line-break/>the office</text:p></office:text></office:body></office:document-content>`,
 		})
-		expect((await officePreviewSections(odt))[0]?.text).toBe('Summer camp\nTwo   weeks\tJuly\nPrices\nAsk\nthe office')
+		expect((await officePreviewSections(odt))[0]?.text).toBe('Summer camp\nTwo  weeks\tJuly\nPrices\nAsk\nthe office')
 	})
 
 	test('reads a sheet cell by cell, with shared strings and the sheet name', async () => {
