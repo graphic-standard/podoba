@@ -1,5 +1,6 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-GlobalRegistrator.register()
+// A real page origin: on about:blank the origin is "null" and no relative source resolves.
+GlobalRegistrator.register({ url: 'https://cms.example/admin/' })
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -49,6 +50,11 @@ describe('AssetFilePreview', () => {
 
 	test('a source outside the prefix is never fetched and shows the error with a retry', async () => {
 		const calls: string[] = []
+		// The same viewer with an allowed source does fetch, so the refusal below is the prefix's doing.
+		await render(<AssetFilePreview source="/media/notes.txt" name="Notes" kind="text" pathPrefix="/media/" fetcher={serving('x', calls)} />)
+		await settle()
+		expect(calls).toEqual(['https://cms.example/media/notes.txt'])
+		calls.length = 0
 		await render(<AssetFilePreview source="/api/secret" name="Notes" kind="text" pathPrefix="/media/" fetcher={serving('x', calls)} labels={{ retry: 'Again' }} />)
 		await settle()
 		expect(calls).toHaveLength(0)
